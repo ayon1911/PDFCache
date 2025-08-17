@@ -17,24 +17,53 @@ private extension HTTPURLResponse {
 
 /// Actor-based PDF cache with request coalescing (one network call per URL at a time).
 actor PDFCache {
+    
     // MARK: - Stored state (actor-isolated)
+    private let folder: URL
+    private let userDefaults: UserDefaults
+    private let session: URLSession
 
-    private let folder: URL = {
+    /// DI-friendly init (defaults keep your production behavior the same)
+    init(folder: URL? = nil, userDefaults: UserDefaults = .standard, session: URLSession? = nil) {
+        self.userDefaults = userDefaults
+        self.folder = folder ?? Self.defaultFolder()
+        self.session = session ?? Self.defaultSession()
+//        if let folder {
+//            self.folder = folder
+//            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+//        } else {
+//            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+//            let directory  = docs.appendingPathComponent("CachedPDFs")
+//            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+//            print("📁 PDF cache folder:", directory.path)
+//            self.folder = directory
+//        }
+//        
+//        if let session {
+//            self.session = session
+//        } else {
+//            let config = URLSessionConfiguration.default
+//            config.waitsForConnectivity = true
+//            config.requestCachePolicy = .reloadIgnoringLocalCacheData
+//            self.session = URLSession(configuration: config)
+//        }
+    }
+    
+    static func defaultFolder() -> URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let dir  = docs.appendingPathComponent("CachedPDFs")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        print("📁 PDF cache folder:", dir.path)
-        return dir
-    }()
-
-    private let userDefaults = UserDefaults.standard
-
-    private let session: URLSession = {
-        let c = URLSessionConfiguration.default
-        c.waitsForConnectivity = true
-        c.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: c)
-    }()
+        let directory  = docs.appendingPathComponent("CachedPDFs")
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        print("📁 PDF cache folder:", directory.path)
+        return directory
+        
+    }
+    
+    static func defaultSession() -> URLSession {
+        let config = URLSessionConfiguration.default
+        config.waitsForConnectivity = true
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }
 
     /// Deduplicate concurrent fetches for the same URL
     private var inFlight: [String: Task<URL?, Never>] = [:]
@@ -60,7 +89,7 @@ actor PDFCache {
 
     /// Returns the local file URL if the PDF is already cached (no network).
     func localCopyIfExists(for remote: URL) -> URL? {
-        let local = localURL(remote)
+        let local = createLocalURL(remote)
         return fileExists(local) ? local : nil
     }
 
@@ -69,10 +98,10 @@ actor PDFCache {
     private func fetchInternal(_ url: URL) async -> URL? {
         print("DEBUG: ➡️ PDF fetch:", url.absoluteString)
 
-        let req = buildRequest(for: url)
+        let request = buildRequest(for: url)
 
         do {
-            let (data, response) = try await session.data(for: req)
+            let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse else {
                 return localIfExists(for: url, logPrefix: "DEBUG: ⚠️ No HTTP response")
             }
@@ -105,7 +134,7 @@ actor PDFCache {
         let lastModifiedHeaderValue = http.header("Last-Modified") ?? "nil"
         print("DEBUG: ⬅️ HTTP", http.statusCode, "| ETag:", eTagHeaderValue, "| Last-Modified:", lastModifiedHeaderValue)
 
-        let local = localURL(finalURL)
+        let local = createLocalURL(finalURL)
 
         switch http.statusCode {
         case 200:
@@ -129,7 +158,9 @@ actor PDFCache {
             let size = (try? FileManager.default
                 .attributesOfItem(atPath: local.path)[.size] as? NSNumber)?
                 .intValue ?? data.count
+            
             print("DEBUG: 💾 Saved PDF locally:", local.lastPathComponent, "| size:", size, "bytes")
+            
             if ETagString != "nil" { userDefaults.setValue(ETagString, forKey: eTagKey(finalURL)) }
             if lastModified != "nil" { userDefaults.setValue(lastModified, forKey: lastModKey(finalURL)) }
             return local
@@ -142,7 +173,7 @@ actor PDFCache {
 
     /// Fallback to existing local file (if any) with a log prefix.
     private func localIfExists(for url: URL, logPrefix: String) -> URL? {
-        let local = localURL(url)
+        let local = createLocalURL(url)
         let exists = fileExists(local)
         print(logPrefix, "| local exists:", exists ? "yes" : "no")
         return exists ? local : nil
@@ -157,7 +188,7 @@ actor PDFCache {
     private func eTagKey(_ u: URL) -> String { "Etag::\(u.absoluteString)" }
     private func lastModKey(_ u: URL) -> String { "LastMod::\(u.absoluteString)" }
 
-    private func localURL(_ u: URL) -> URL {
+    private func createLocalURL(_ u: URL) -> URL {
         folder.appendingPathComponent(sha256Hex(u.absoluteString) + ".pdf")
     }
 
