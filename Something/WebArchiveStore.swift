@@ -19,7 +19,7 @@ struct WebArchiveStore {
 
     // Always derive the same filename from a *canonical* URL
     private static func archiveURL(for pageURL: URL) -> URL {
-        let key = canonicalKey(for: pageURL)
+        let key = simpleName(for: pageURL)
         return folder.appendingPathComponent(key + ".webarchive")
     }
 
@@ -59,31 +59,40 @@ struct WebArchiveStore {
     // MARK: - Helpers
 
     /// Build a stable key for hashing (lowercase host/scheme, drop fragment, normalize path)
-    private static func canonicalKey(for url: URL) -> String {
-        var c = URLComponents(url: url, resolvingAgainstBaseURL: false) ?? URLComponents()
-        c.scheme = c.scheme?.lowercased()
-        c.host   = c.host?.lowercased()
-        c.fragment = nil
-        // normalize path (ensure trailing slash for directory-like paths)
-        var p = c.path
-        if p.isEmpty { p = "/" }
-        c.path = p
-        let s = c.string ?? url.absoluteString
-        return sha256Hex(s)
-    }
-
-    private static func sha256Hex(_ s: String) -> String {
-        #if canImport(CryptoKit)
-        let d = SHA256.hash(data: Data(s.utf8))
-        return d.map { String(format: "%02x", $0) }.joined()
-        #else
-        return fnv64(s)
-        #endif
-    }
-
-    private static func fnv64(_ s: String) -> String {
-        var h = UInt64(1469598103934665603)
-        for b in s.utf8 { h ^= UInt64(b); h &*= 1099511628211 }
-        return String(format: "%016llx", h)
+//    private static func canonicalKey(for url: URL) -> String {
+//        var c = URLComponents(url: url, resolvingAgainstBaseURL: false) ?? URLComponents()
+//        c.scheme = c.scheme?.lowercased()
+//        c.host   = c.host?.lowercased()
+//        c.fragment = nil
+//        // normalize path (ensure trailing slash for directory-like paths)
+//        var p = c.path
+//        if p.isEmpty { p = "/" }
+//        c.path = p
+//        let s = c.string ?? url.absoluteString
+//        return sha256Hex(s)
+//    }
+//
+//    private static func sha256Hex(_ s: String) -> String {
+//        #if canImport(CryptoKit)
+//        let d = SHA256.hash(data: Data(s.utf8))
+//        return d.map { String(format: "%02x", $0) }.joined()
+//        #else
+//        return fnv64(s)
+//        #endif
+//    }
+//
+//    private static func fnv64(_ s: String) -> String {
+//        var h = UInt64(1469598103934665603)
+//        for b in s.utf8 { h ^= UInt64(b); h &*= 1099511628211 }
+//        return String(format: "%016llx", h)
+//    }
+    
+    private static func simpleName(for url: URL) -> String {
+        let host = (url.host ?? "page").replacingOccurrences(of: "^www\\.", with: "", options: .regularExpression)
+        let last = url.lastPathComponent.isEmpty ? "index" : url.lastPathComponent
+        var base = "\(host)_\(last)"
+            .replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
+        if base.count > 80 { base = String(base.prefix(80)) }       // cap length (optional)
+        return base + ".webarchive"
     }
 }

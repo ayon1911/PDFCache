@@ -4,7 +4,7 @@ import WebKit
 final class WebViewController: UIViewController {
 
     // 👉 Set your starting page (the one you want offline)
-    private let START_URL = URL(string: "https://www.dkv-mobility.com/en/en/privacy/")!
+    private let START_URL = URL(string: "https://www.dkv-mobility.com/de/de/privacy/")!
     private let pdfCache = PDFCache()
     
     private lazy var webView: WKWebView = {
