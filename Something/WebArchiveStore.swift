@@ -2,31 +2,36 @@ import Foundation
 import WebKit
 import CryptoKit
 
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
+
 struct WebArchiveStore {
 
-    // Location for all web archives
-    private static var folder: URL = {
+    // Where archives live
+    private static let folder: URL = {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let dir = docs.appendingPathComponent("OfflineWebArchives")
+        let dir  = docs.appendingPathComponent("OfflineWebArchives")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         print("DEBUG: 📁 WebArchive folder:", dir.path)
         return dir
     }()
 
-    // Unique filename per URL (hash keeps it short & safe)
-    private static func file(for pageURL: URL) -> URL {
-        folder.appendingPathComponent(sha256Hex(pageURL.absoluteString) + ".webarchive")
+    // Always derive the same filename from a *canonical* URL
+    private static func archiveURL(for pageURL: URL) -> URL {
+        let key = canonicalKey(for: pageURL)
+        return folder.appendingPathComponent(key + ".webarchive")
     }
 
     static func save(from webView: WKWebView, for pageURL: URL, completion: ((Bool) -> Void)? = nil) {
         webView.createWebArchiveData { (result: Result<Data, Error>) in
             switch result {
             case .success(let data):
-                let path = file(for: pageURL)
+                let url = archiveURL(for: pageURL)
                 do {
-                    try data.write(to: path, options: [.atomic, .completeFileProtectionUnlessOpen])
-                    let size = (try? FileManager.default.attributesOfItem(atPath: path.path)[.size] as? NSNumber)?.intValue ?? data.count
-                    print("DEBUG: 💾 Saved WEB ARCHIVE:", path.lastPathComponent, "| size:", size, "bytes")
+                    try data.write(to: url, options: [.atomic, .completeFileProtectionUnlessOpen])
+                    let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? data.count
+                    print("DEBUG: 💾 Saved WEB ARCHIVE:", url.lastPathComponent, "| size:", size, "bytes")
                     completion?(true)
                 } catch {
                     print("DEBUG: ❌ WebArchive write failed:", error.localizedDescription)
@@ -40,31 +45,40 @@ struct WebArchiveStore {
     }
 
     static func loadIfAvailable(into webView: WKWebView, for pageURL: URL) -> Bool {
-        let path = file(for: pageURL)
-        guard let data = try? Data(contentsOf: path) else {
-            print("DEBUG: ℹ️ No webarchive on disk for:", pageURL.absoluteString)
+        let url = archiveURL(for: pageURL)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            print("DEBUG: ℹ️ No webarchive on disk for:", url.path)
             return false
         }
-        print("DEBUG: 📦 Loading WEB ARCHIVE:", path.lastPathComponent, "| bytes:", data.count)
-        webView.load(data,
-                     mimeType: "application/x-webarchive",
-                     characterEncodingName: "UTF-8",
-                     baseURL: path.deletingLastPathComponent())
+        print("DEBUG: 📦 Loading WEB ARCHIVE:", url.lastPathComponent)
+        // Prefer loading the file URL directly
+        webView.loadFileURL(url, allowingReadAccessTo: folder)
         return true
     }
 
-    // Tiny hash helper (matches the one in PDFCache)
+    // MARK: - Helpers
+
+    /// Build a stable key for hashing (lowercase host/scheme, drop fragment, normalize path)
+    private static func canonicalKey(for url: URL) -> String {
+        var c = URLComponents(url: url, resolvingAgainstBaseURL: false) ?? URLComponents()
+        c.scheme = c.scheme?.lowercased()
+        c.host   = c.host?.lowercased()
+        c.fragment = nil
+        // normalize path (ensure trailing slash for directory-like paths)
+        var p = c.path
+        if p.isEmpty { p = "/" }
+        c.path = p
+        let s = c.string ?? url.absoluteString
+        return sha256Hex(s)
+    }
+
     private static func sha256Hex(_ s: String) -> String {
-        if #available(iOS 13.0, *) {
-            #if canImport(CryptoKit)
-            let d = SHA256.hash(data: Data(s.utf8))
-            return d.map { String(format: "%02x", $0) }.joined()
-            #else
-            return fnv64(s)
-            #endif
-        } else {
-            return fnv64(s)
-        }
+        #if canImport(CryptoKit)
+        let d = SHA256.hash(data: Data(s.utf8))
+        return d.map { String(format: "%02x", $0) }.joined()
+        #else
+        return fnv64(s)
+        #endif
     }
 
     private static func fnv64(_ s: String) -> String {
@@ -73,4 +87,3 @@ struct WebArchiveStore {
         return String(format: "%016llx", h)
     }
 }
-

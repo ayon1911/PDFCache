@@ -4,7 +4,7 @@ import WebKit
 final class WebViewController: UIViewController {
 
     // 👉 Set your starting page (the one you want offline)
-    private let START_URL = URL(string: "https://www.dkv-mobility.com/en/privacy/")!
+    private let START_URL = URL(string: "https://www.dkv-mobility.com/en/en/privacy/")!
     private let pdfCache = PDFCache()
     
     private lazy var webView: WKWebView = {
@@ -79,16 +79,18 @@ extension WebViewController: WKNavigationDelegate {
         }
 
         // Intercept PDFs (remote only; file:// PDFs from snapshot load naturally)
-            guard isRemotePDF(link) else {
-                decisionHandler(.allow)
-                return
-            }
-            print("DEBUG: 📄 Intercepted PDF tap:", link.absoluteString)
-            decisionHandler(.cancel)
+        guard isRemotePDF(link) else {
+            decisionHandler(.allow)
+            return
+        }
+        print("DEBUG: 📄 Intercepted PDF tap:", link.absoluteString)
+        decisionHandler(.cancel)
         
         if !NetworkReachability.isConnected {
             // ---- Offline fast-path: open local immediately if cached ----
-            openPDFIfCachedLocally(for: link, in: webView)
+            Task {
+                await openPDFIfCachedLocally(for: link, in: webView)
+            }
         } else {
             // ---- Online path: fetch (revalidate) then open local copy ----
             fetchFromOnlineAndOpen(link, in: webView)
@@ -107,10 +109,17 @@ extension WebViewController: WKNavigationDelegate {
             print("DEBUG: 🔎 Prefetch found \(list.count) PDF link(s).")
             list.compactMap(URL.init(string:)).forEach { url in
                 print("   ↪︎ warming:", url.absoluteString)
-                self.pdfCache.fetch(url) { local in
-                    if let local { print("DEBUG: ✅ warmed (LOCAL ready):", local.lastPathComponent) }
-                    else { print("DEBUG: ⚠️ warm skipped:", url.absoluteString) }
+                Task {
+                    let local = await self.pdfCache.fetch(url)
+                    if let local { print("DEBUG: ✅ warmed (LOCAL ready):", local.lastPathComponent)
+                    } else {
+                        print("DEBUG: ⚠️ warm skipped:", url.absoluteString)
+                    }
                 }
+//                self.pdfCache.fetch(url) { local in
+//                    if let local { print("DEBUG: ✅ warmed (LOCAL ready):", local.lastPathComponent) }
+//                    else { print("DEBUG: ⚠️ warm skipped:", url.absoluteString) }
+//                }
             }
         }
     }
@@ -143,9 +152,9 @@ extension WebViewController {
         return (scheme == "http" || scheme == "https") && url.pathExtension.lowercased() == "pdf"
     }
     
-    // Handle offline fast-path; open pdf locally if cached
-    private func openPDFIfCachedLocally(for link: URL, in webView: WKWebView) {
-        if let local = pdfCache.localCopyIfExists(for: link) {
+    /// Handle offline fast-path; open pdf locally if cached asynchronously.
+    private func openPDFIfCachedLocally(for link: URL, in webView: WKWebView) async {
+        if let local = await pdfCache.localCopyIfExists(for: link) {
             print("DEBUG: 📴 Offline → opening LOCAL cached PDF:", local.lastPathComponent)
             webView.loadFileURL(local, allowingReadAccessTo: local.deletingLastPathComponent())
         } else {
@@ -155,16 +164,16 @@ extension WebViewController {
     
     // Handle online fetching if local copy is not available
     private func fetchFromOnlineAndOpen(_ link: URL, in webView: WKWebView) {
-        pdfCache.fetch(link) { local in
-            DispatchQueue.main.async {
-                if let local {
-                    print("DEBUG: 🌐 Online → opening LOCAL cached PDF:", local.lastPathComponent)
-                    webView.loadFileURL(local, allowingReadAccessTo: local.deletingLastPathComponent())
-                } else {
-                    print("DEBUG: 🌐 Online but no local cache; opening REMOTE PDF:", link.absoluteString)
-                    webView.load(URLRequest(url: link))
-                }
+        Task {
+            let local = await pdfCache.fetch(link)
+            if let local {
+                print("DEBUG: 🌐 Online → opening LOCAL cached PDF:", local.lastPathComponent)
+                webView.loadFileURL(local, allowingReadAccessTo: local.deletingLastPathComponent())
+            } else {
+                print("DEBUG: 🌐 Online but no local cache; opening REMOTE PDF:", link.absoluteString)
+                webView.load(URLRequest(url: link))
             }
         }
     }
 }
+

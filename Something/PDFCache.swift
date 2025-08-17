@@ -3,16 +3,32 @@ import Foundation
 import CryptoKit
 #endif
 
-final class PDFCache {
+// Case-insensitive header lookup
+private extension HTTPURLResponse {
+    nonisolated func header(_ name: String) -> String? {
+        for (k, v) in allHeaderFields {
+            if let ks = k as? String, ks.caseInsensitiveCompare(name) == .orderedSame {
+                return "\(v)"
+            }
+        }
+        return nil
+    }
+}
+
+/// Actor-based PDF cache with request coalescing (one network call per URL at a time).
+actor PDFCache {
+    // MARK: - Stored state (actor-isolated)
+
     private let folder: URL = {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let dir = docs.appendingPathComponent("CachedPDFs")
+        let dir  = docs.appendingPathComponent("CachedPDFs")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        print("DEBUG: 📁 PDF cache folder:", dir.path)
+        print("📁 PDF cache folder:", dir.path)
         return dir
     }()
 
-    private let userDefault = UserDefaults.standard
+    private let userDefaults = UserDefaults.standard
+
     private let session: URLSession = {
         let c = URLSessionConfiguration.default
         c.waitsForConnectivity = true
@@ -20,86 +36,130 @@ final class PDFCache {
         return URLSession(configuration: c)
     }()
 
+    /// Deduplicate concurrent fetches for the same URL
+    private var inFlight: [String: Task<URL?, Never>] = [:]
+
+    // MARK: - Public API
+
+    /// Fetches (or revalidates) a PDF and returns the local file URL.
+    /// If already cached and unmodified (304), serves the local copy.
+    /// On network error, falls back to local if present.
+    func fetch(_ url: URL) async -> URL? {
+        let key = url.absoluteString
+        if let existing = inFlight[key] { return await existing.value }
+
+        let task = Task<URL?, Never> { [weak self] in
+            guard let self else { return nil }
+            return await self.fetchInternal(url)
+        }
+        inFlight[key] = task
+        let result = await task.value
+        inFlight[key] = nil
+        return result
+    }
+
+    /// Returns the local file URL if the PDF is already cached (no network).
+    func localCopyIfExists(for remote: URL) -> URL? {
+        let local = localURL(remote)
+        return fileExists(local) ? local : nil
+    }
+
+    // MARK: - Internal pipeline
+
+    private func fetchInternal(_ url: URL) async -> URL? {
+        print("DEBUG: ➡️ PDF fetch:", url.absoluteString)
+
+        let req = buildRequest(for: url)
+
+        do {
+            let (data, response) = try await session.data(for: req)
+            guard let http = response as? HTTPURLResponse else {
+                return localIfExists(for: url, logPrefix: "DEBUG: ⚠️ No HTTP response")
+            }
+            let finalURL = response.url ?? url
+            return handleHTTP(http: http, data: data, originalURL: url, finalURL: finalURL)
+        } catch {
+            return localIfExists(for: url, logPrefix: "DEBUG: ❌ Network error: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Helpers (small, focused)
+
+    /// Build a conditional request with stored ETag / Last-Modified.
+    private func buildRequest(for url: URL) -> URLRequest {
+        var request = URLRequest(url: url, timeoutInterval: 30)
+        if let eTagKeyValue = userDefaults.string(forKey: eTagKey(url)) {
+            request.setValue(eTagKeyValue, forHTTPHeaderField: "If-None-Match")
+            print("   ↪︎ If-None-Match:", eTagKeyValue)
+        }
+        if let lastModifiedValue = userDefaults.string(forKey: lastModKey(url)) {
+            request.setValue(lastModifiedValue, forHTTPHeaderField: "If-Modified-Since")
+            print("   ↪︎ If-Modified-Since:", lastModifiedValue)
+        }
+        return request
+    }
+
+    /// Handle 200/304/other and route to save/fallback.
+    private func handleHTTP(http: HTTPURLResponse, data: Data, originalURL: URL, finalURL: URL) -> URL? {
+        let eTagHeaderValue = http.header("ETag") ?? "nil"
+        let lastModifiedHeaderValue = http.header("Last-Modified") ?? "nil"
+        print("DEBUG: ⬅️ HTTP", http.statusCode, "| ETag:", eTagHeaderValue, "| Last-Modified:", lastModifiedHeaderValue)
+
+        let local = localURL(finalURL)
+
+        switch http.statusCode {
+        case 200:
+            return save(data: data, to: local, ETagString: eTagHeaderValue, lastModified: lastModifiedHeaderValue, finalURL: finalURL)
+
+        case 304:
+            print("DEBUG: ♻️ Not Modified — using LOCAL:", local.lastPathComponent)
+            return fileExists(local) ? local : nil
+
+        default:
+            print("DEBUG: ⚠️ HTTP", http.statusCode, "— using local if present:",
+                  fileExists(local) ? local.lastPathComponent : "none")
+            return fileExists(local) ? local : nil
+        }
+    }
+
+    /// Persist bytes and update validators.
+    private func save(data: Data, to local: URL, ETagString: String, lastModified: String, finalURL: URL) -> URL? {
+        do {
+            try data.write(to: local, options: [.atomic, .completeFileProtectionUnlessOpen])
+            let size = (try? FileManager.default
+                .attributesOfItem(atPath: local.path)[.size] as? NSNumber)?
+                .intValue ?? data.count
+            print("DEBUG: 💾 Saved PDF locally:", local.lastPathComponent, "| size:", size, "bytes")
+            if ETagString != "nil" { userDefaults.setValue(ETagString, forKey: eTagKey(finalURL)) }
+            if lastModified != "nil" { userDefaults.setValue(lastModified, forKey: lastModKey(finalURL)) }
+            return local
+        } catch {
+            print("DEBUG: ❌ Write failed:", error.localizedDescription,
+                  "| local exists:", fileExists(local) ? "yes" : "no")
+            return fileExists(local) ? local : nil
+        }
+    }
+
+    /// Fallback to existing local file (if any) with a log prefix.
+    private func localIfExists(for url: URL, logPrefix: String) -> URL? {
+        let local = localURL(url)
+        let exists = fileExists(local)
+        print(logPrefix, "| local exists:", exists ? "yes" : "no")
+        return exists ? local : nil
+    }
+
+    private func fileExists(_ url: URL) -> Bool {
+        FileManager.default.fileExists(atPath: url.path)
+    }
+
+    // MARK: - Keys & paths
+
     private func eTagKey(_ u: URL) -> String { "Etag::\(u.absoluteString)" }
-    private func latestModifiedKey(_ u: URL) -> String { "LastMod::\(u.absoluteString)" }
+    private func lastModKey(_ u: URL) -> String { "LastMod::\(u.absoluteString)" }
+
     private func localURL(_ u: URL) -> URL {
         folder.appendingPathComponent(sha256Hex(u.absoluteString) + ".pdf")
     }
-
-    func fetch(_ url: URL, completion: @escaping (URL?) -> Void) {
-        let local = localURL(url)
-        print("DEBUG: ➡️ PDF fetch:", url.absoluteString)
-
-        var req = URLRequest(url: url, timeoutInterval: 30)
-        if let e = userDefault.string(forKey: eTagKey(url)) {
-            req.setValue(e, forHTTPHeaderField: "If-None-Match")
-            print("   ↪︎ If-None-Match:", e)
-        }
-        if let lm = userDefault.string(forKey: latestModifiedKey(url)) {
-            req.setValue(lm, forHTTPHeaderField: "If-Modified-Since")
-            print("   ↪︎ If-Modified-Since:", lm)
-        }
-
-        session.dataTask(with: req) { data, resp, err in
-            if let err {
-                let hasLocal = FileManager.default.fileExists(atPath: local.path)
-                print("DEBUG: ❌ Network error:", err.localizedDescription, "| local exists:", hasLocal ? "yes" : "no")
-                completion(hasLocal ? local : nil)
-                return
-            }
-            guard let http = resp as? HTTPURLResponse else {
-                let hasLocal = FileManager.default.fileExists(atPath: local.path)
-                print("DEBUG: ⚠️ No HTTP response | local exists:", hasLocal ? "yes" : "no")
-                completion(hasLocal ? local : nil)
-                return
-            }
-
-            let finalURL = resp?.url ?? url
-            let finalLocal = self.localURL(finalURL)
-
-            let et = http.header("ETag") ?? "nil"
-            let lm = http.header("Last-Modified") ?? "nil"
-            print("DEBUG: ⬅️ HTTP", http.statusCode, "| ETag:", et, "| Last-Modified:", lm)
-
-            switch http.statusCode {
-            case 200:
-                guard let data = data else {
-                    let hasLocal = FileManager.default.fileExists(atPath: finalLocal.path)
-                    print("DEBUG: ⚠️ Empty body on 200 | local exists:", hasLocal ? "yes" : "no")
-                    completion(hasLocal ? finalLocal : nil)
-                    return
-                }
-                do {
-                    try data.write(to: finalLocal, options: [.atomic, .completeFileProtectionUnlessOpen])
-                    let size = (try? FileManager.default.attributesOfItem(atPath: finalLocal.path)[.size] as? NSNumber)?.intValue ?? data.count
-                    print("DEBUG: 💾 Saved PDF locally:", finalLocal.lastPathComponent, "| size:", size, "bytes")
-                    if et != "nil" { self.userDefault.setValue(et, forKey: self.eTagKey(finalURL)) }
-                    if lm != "nil" { self.userDefault.setValue(lm, forKey: self.latestModifiedKey(finalURL)) }
-                    completion(finalLocal)
-                } catch {
-                    let hasLocal = FileManager.default.fileExists(atPath: finalLocal.path)
-                    print("DEBUG: ❌ Write failed:", error.localizedDescription, "| local exists:", hasLocal ? "yes" : "no")
-                    completion(hasLocal ? finalLocal : nil)
-                }
-
-            case 304:
-                print("DEBUG: ♻️ Not Modified — using LOCAL:", finalLocal.lastPathComponent)
-                completion(FileManager.default.fileExists(atPath: finalLocal.path) ? finalLocal : nil)
-
-            default:
-                let hasLocal = FileManager.default.fileExists(atPath: finalLocal.path)
-                print("DEBUG: ⚠️ HTTP", http.statusCode, "— using local if present:", hasLocal ? finalLocal.lastPathComponent : "none")
-                completion(hasLocal ? finalLocal : nil)
-            }
-        }.resume()
-    }
-    
-    func localCopyIfExists(for remote: URL) -> URL? {
-        let localPath = localURL(remote)
-        return FileManager.default.fileExists(atPath:  localPath.path) ? localPath : nil
-    }
-
-    // MARK: helpers
 
     private func sha256Hex(_ s: String) -> String {
         #if canImport(CryptoKit)
@@ -114,15 +174,3 @@ final class PDFCache {
         return String(format: "%016llx", h)
     }
 }
-
-private extension HTTPURLResponse {
-    func header(_ name: String) -> String? {
-        for (k, v) in allHeaderFields {
-            if let ks = k as? String, ks.caseInsensitiveCompare(name) == .orderedSame {
-                return "\(v)"
-            }
-        }
-        return nil
-    }
-}
-
